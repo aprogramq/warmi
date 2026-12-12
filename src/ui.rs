@@ -1,10 +1,82 @@
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
+use windows::core::BOOL;
 use windows_reactor::*;
 
 use crate::temperature::{KELVIN_STEP, NEUTRAL_KELVIN, WARMEST_KELVIN};
 use crate::{display, tray};
+
+const PANEL_PADDING: f64 = 20.0;
+const SLIDER_HEIGHT: f64 = 32.0;
+
+const THUMB_RADIUS: f64 = 10.0;
+const THUMB_RIGHT_CLICK_RADIUS: f64 = THUMB_RADIUS + 30.0;
+
+const MARKER_RADIUS: f64 = 5.5;
+const SNAP_RADIUS_KELVIN: u16 = 300;
+
+const TRACK_LENGTH: f64 = tray::PANEL_WIDTH - 2.0 * (PANEL_PADDING + THUMB_RADIUS);
+
+const TEMPERATURE_RANGE: u16 = NEUTRAL_KELVIN - WARMEST_KELVIN;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ThumbState {
+    #[default]
+    Normal,
+    Hovered,
+    Pressed,
+    Disabled,
+}
+
+impl ThumbState {
+    fn diameter(self) -> f64 {
+        let scale = match self {
+            Self::Normal => 0.86,
+            Self::Hovered | Self::Disabled => 1.167,
+            Self::Pressed => 0.71,
+        };
+
+        12.0 * scale
+    }
+
+    fn duration(self) -> Duration {
+        match self {
+            Self::Normal | Self::Disabled => Duration::from_millis(167),
+            Self::Hovered | Self::Pressed => Duration::from_millis(250),
+        }
+    }
+
+    fn opacity(self) -> f64 {
+        match self {
+            Self::Normal | Self::Disabled => 1.0,
+            Self::Hovered => 0.9,
+            Self::Pressed => 0.8,
+        }
+    }
+}
+
+struct ThumbTransition {
+    from: f64,
+    started: Instant,
+}
+
+impl ThumbTransition {
+    fn diameter(&self, target: ThumbState, now: Instant) -> f64 {
+        let progress = now
+            .duration_since(self.started)
+            .div_duration_f64(target.duration());
+
+        let t = progress.min(1.0).cbrt();
+        let eased = t * t * (3.0 - 2.0 * t);
+
+        self.from + (target.diameter() - self.from) * eased
+    }
+}
 
 struct DisplayState {
     info: display::DisplayInfo,
@@ -31,6 +103,12 @@ pub enum Message {
     Select(Option<usize>),
     Brightness(f64),
     Warmth(f64),
+    TemperaturePressed(PointerEventInfo, u16),
+    TemperatureEntered(PointerEventInfo),
+    TemperatureMoved(PointerEventInfo),
+    TemperatureReleased(PointerEventInfo),
+    TemperatureExited,
+    TemperatureDragCanceled,
     ErrorHeightChanged(f64),
     Refresh,
     Reset,
@@ -52,9 +130,20 @@ impl PartialEq for PanelInput {
     }
 }
 
+struct TemperatureDrag {
+    offset: f64,
+    ignored_marker: Option<u16>,
+}
+
 pub struct Panel {
     controller: Rc<display::Controller>,
     displays: Vec<DisplayState>,
+    temperature_markers: Vec<u16>,
+    temperature_slider: ElementRef<Slider>,
+    temperature_drag: Option<TemperatureDrag>,
+    temperature_pointer: Option<PointerEventInfo>,
+    thumb_state: ThumbState,
+    thumb_transition: Option<ThumbTransition>,
     selection: Selection,
     load_state: LoadState,
     refresh_error: Option<String>,
@@ -114,6 +203,16 @@ impl Panel {
     fn receive_display_events(&mut self) {
         for event in self.controller.take_events() {
             match event {
+                display::Event::TemperatureMarkersLoaded(mut markers) => {
+                    markers.retain(|value| {
+                        (WARMEST_KELVIN..=NEUTRAL_KELVIN).contains(value)
+                            && value.is_multiple_of(KELVIN_STEP)
+                    });
+                    markers.sort_unstable();
+                    markers.dedup();
+
+                    self.temperature_markers = markers;
+                }
                 display::Event::Refreshed(result) => {
                     self.load_state = LoadState::Ready;
 
@@ -237,6 +336,165 @@ impl Panel {
         }
     }
 
+    fn nearest_marker(&self, kelvin: u16) -> Option<u16> {
+        self.temperature_markers
+            .iter()
+            .copied()
+            .min_by_key(|marker| marker.abs_diff(kelvin))
+            .filter(|&marker| within_snap_range(kelvin, marker))
+    }
+
+    fn drag_temperature(&mut self, x: f64) {
+        let Some(drag) = &mut self.temperature_drag else {
+            return;
+        };
+
+        let kelvin = temperature_at(x - drag.offset);
+        if let Some(marker) = drag.ignored_marker
+            && !within_snap_range(kelvin, marker)
+        {
+            drag.ignored_marker = None;
+        }
+
+        let ignored_marker = drag.ignored_marker;
+        let snapped = self
+            .nearest_marker(kelvin)
+            .filter(|&marker| Some(marker) != ignored_marker)
+            .unwrap_or(kelvin);
+
+        self.set_warmth(snapped);
+    }
+
+    fn temperature_state(&self) -> SliderState {
+        SliderState::from_values(
+            self.displays[self.selected_indices()]
+                .iter()
+                .filter(|display| display.info.warmth.is_some())
+                .map(|display| display.warmth),
+            NEUTRAL_KELVIN,
+            "—",
+            " K",
+        )
+    }
+
+    fn update_thumb_animation(&mut self) {
+        if self.temperature_markers.is_empty() {
+            if self.thumb_transition.take().is_some() {
+                tray::stop_thumb_animation();
+            }
+
+            self.thumb_state = ThumbState::Normal;
+            return;
+        }
+
+        let warmth = self.temperature_state();
+        let target = if self.is_loading() || !warmth.available {
+            ThumbState::Disabled
+        } else if self.temperature_drag.is_some() {
+            ThumbState::Pressed
+        } else if self.temperature_pointer.is_some_and(|pointer| {
+            (pointer.x - temperature_x(warmth.stepped_temperature()))
+                .hypot(pointer.y - SLIDER_HEIGHT / 2.0)
+                <= THUMB_RADIUS
+        }) {
+            ThumbState::Hovered
+        } else {
+            ThumbState::Normal
+        };
+
+        let now = Instant::now();
+        if target != self.thumb_state {
+            let from = self.thumb_diameter(now);
+            self.thumb_state = target;
+
+            if animations_enabled()
+                && (self.thumb_transition.is_some() || tray::start_thumb_animation().is_ok())
+            {
+                self.thumb_transition = Some(ThumbTransition { from, started: now });
+            } else if self.thumb_transition.take().is_some() {
+                tray::stop_thumb_animation();
+            }
+        } else if self
+            .thumb_transition
+            .as_ref()
+            .is_some_and(|transition| now.duration_since(transition.started) >= target.duration())
+        {
+            self.thumb_transition = None;
+            tray::stop_thumb_animation();
+        }
+    }
+
+    fn thumb_diameter(&self, now: Instant) -> f64 {
+        self.thumb_transition
+            .as_ref()
+            .map_or(self.thumb_state.diameter(), |transition| {
+                transition.diameter(self.thumb_state, now)
+            })
+    }
+
+    fn temperature_pressed(&mut self, pointer: PointerEventInfo, current: u16) {
+        if self.is_loading() {
+            return;
+        }
+
+        let distance =
+            |kelvin| (pointer.x - temperature_x(kelvin)).hypot(pointer.y - SLIDER_HEIGHT / 2.0);
+
+        if pointer.is_left_button_pressed && !self.temperature_markers.is_empty() {
+            let _ = self.temperature_slider.request_focus();
+
+            let drag = if distance(current) <= THUMB_RADIUS {
+                TemperatureDrag {
+                    offset: pointer.x - temperature_x(current),
+                    ignored_marker: self.nearest_marker(current),
+                }
+            } else {
+                TemperatureDrag {
+                    offset: 0.0,
+                    ignored_marker: None,
+                }
+            };
+
+            self.temperature_drag = Some(drag);
+            self.drag_temperature(pointer.x);
+
+            if !pointer.capture_succeeded {
+                self.temperature_drag = None;
+            }
+
+            return;
+        }
+
+        if !pointer.is_right_button_pressed {
+            return;
+        }
+
+        let clicked_marker = self
+            .temperature_markers
+            .iter()
+            .copied()
+            .find(|&marker| distance(marker) <= MARKER_RADIUS + 1.0);
+
+        let target = if distance(current) <= THUMB_RADIUS {
+            current
+        } else if let Some(marker) = clicked_marker {
+            marker
+        } else if distance(current) <= THUMB_RIGHT_CLICK_RADIUS {
+            current
+        } else {
+            return;
+        };
+
+        if self.temperature_markers.contains(&target) {
+            self.temperature_markers.retain(|&marker| marker != target);
+        } else {
+            self.temperature_markers.push(current);
+        }
+
+        self.controller
+            .set_temperature_markers(self.temperature_markers.clone());
+    }
+
     fn reset(&mut self) {
         if self.is_loading() {
             return;
@@ -262,6 +520,10 @@ struct SliderState {
 }
 
 impl SliderState {
+    fn stepped_temperature(&self) -> u16 {
+        (self.value + KELVIN_STEP / 2) / KELVIN_STEP * KELVIN_STEP
+    }
+
     fn from_values(
         mut values: impl Iterator<Item = u16>,
         unavailable_value: u16,
@@ -304,17 +566,6 @@ impl SliderState {
     }
 }
 
-fn label(title: &str, value: String) -> View {
-    Grid::new()
-        .columns([GridLength::Star(1.0), GridLength::Auto])
-        .children((
-            TextBlock::new()
-                .text(title)
-                .font_weight(FontWeight::SEMI_BOLD),
-            TextBlock::new().text(value).grid_column(1).opacity(0.7),
-        ))
-}
-
 impl Component for Panel {
     type Input = PanelInput;
     type Message = Message;
@@ -335,6 +586,12 @@ impl Component for Panel {
         let mut panel = Self {
             controller: Rc::clone(&input.0),
             displays: Vec::new(),
+            temperature_markers: Vec::new(),
+            temperature_slider: ElementRef::new(),
+            temperature_drag: None,
+            temperature_pointer: None,
+            thumb_state: ThumbState::Normal,
+            thumb_transition: None,
             selection: Selection::Display(0),
             load_state: LoadState::Starting,
             refresh_error: None,
@@ -360,6 +617,7 @@ impl Component for Panel {
             Message::Shell(tray::Event::AdjustmentFinished) => {
                 self.adjusting = false;
             }
+            Message::Shell(tray::Event::ThumbAnimationFrame) => {}
             Message::Shell(tray::Event::Reset) | Message::Reset => {
                 self.reset();
             }
@@ -380,10 +638,37 @@ impl Component for Panel {
                 let kelvin = (value.round() as u16).clamp(WARMEST_KELVIN, NEUTRAL_KELVIN);
                 self.set_warmth(kelvin);
             }
+            Message::TemperaturePressed(pointer, current) => {
+                self.temperature_pointer = Some(pointer);
+                self.temperature_pressed(pointer, current);
+            }
+            Message::TemperatureEntered(pointer) => {
+                self.temperature_pointer = Some(pointer);
+            }
+            Message::TemperatureMoved(pointer) => {
+                self.temperature_pointer = Some(pointer);
+                if pointer.is_left_button_pressed {
+                    self.drag_temperature(pointer.x);
+                }
+            }
+            Message::TemperatureReleased(pointer) => {
+                self.temperature_drag = None;
+                self.temperature_pointer = Some(pointer);
+            }
+            Message::TemperatureExited => {
+                self.temperature_pointer = None;
+            }
+            Message::TemperatureDragCanceled => {
+                if self.temperature_drag.take().is_some() {
+                    self.temperature_pointer = None;
+                }
+            }
             Message::ErrorHeightChanged(height) => {
                 self.error_height = height;
             }
         }
+
+        self.update_thumb_animation();
     }
 
     fn view(&self, _: &PanelInput, context: &mut ViewContext<Self>) -> View {
@@ -454,15 +739,8 @@ impl Component for Panel {
             "—",
             "%",
         );
-        let warmth = SliderState::from_values(
-            selected
-                .iter()
-                .filter(|display| display.info.warmth.is_some())
-                .map(|display| display.warmth),
-            NEUTRAL_KELVIN,
-            "—",
-            " K",
-        );
+        let warmth = self.temperature_state();
+        let current = warmth.stepped_temperature();
         let warmth_limit = selected
             .iter()
             .filter_map(|display| {
@@ -488,17 +766,71 @@ impl Component for Panel {
                 .on_value_changed(context.callback(Message::Brightness)),
         ));
 
+        let has_markers = !self.temperature_markers.is_empty();
+        let temperature_slider = Slider::new()
+            .element_ref(&self.temperature_slider)
+            .opacity(if has_markers { 0.0 } else { 1.0 })
+            .height(SLIDER_HEIGHT)
+            .automation_name("Temperature")
+            .automation_id("warmth")
+            .maximum(f64::from(NEUTRAL_KELVIN))
+            .minimum(f64::from(WARMEST_KELVIN))
+            .step_frequency(f64::from(KELVIN_STEP))
+            .value(f64::from(current))
+            .is_enabled(warmth.available && !loading)
+            .on_value_changed(context.callback(Message::Warmth));
+
+        let magnetic = has_markers && warmth.available && !loading;
+        let (rail, thumb) = if has_markers {
+            (
+                temperature_rail(current, magnetic),
+                temperature_thumb(
+                    current,
+                    self.thumb_state,
+                    self.thumb_diameter(Instant::now()),
+                ),
+            )
+        } else {
+            (View::empty(), View::empty())
+        };
+
+        let pointer_layer = if magnetic {
+            Border::new()
+                .background(Color::transparent())
+                .content(View::empty())
+        } else {
+            View::empty()
+        };
+        let tooltip = if magnetic && self.temperature_drag.is_some() {
+            temperature_tooltip(current)
+        } else {
+            View::empty()
+        };
+
+        let track = Border::new()
+            .background(Color::transparent())
+            .capture_pointer_on_press(magnetic)
+            .on_pointer_pressed(
+                context.callback(move |pointer| Message::TemperaturePressed(pointer, current)),
+            )
+            .on_pointer_entered(context.callback(Message::TemperatureEntered))
+            .on_pointer_moved(context.callback(Message::TemperatureMoved))
+            .on_pointer_exited(context.callback(|_| Message::TemperatureExited))
+            .on_pointer_released(context.callback(Message::TemperatureReleased))
+            .on_pointer_capture_lost(context.message(Message::TemperatureDragCanceled))
+            .on_pointer_canceled(context.message(Message::TemperatureDragCanceled))
+            .content(Grid::new().children((
+                temperature_slider,
+                rail,
+                marker_layer(&self.temperature_markers),
+                thumb,
+                pointer_layer,
+                tooltip,
+            )));
+
         let warmth_control = StackPanel::new().spacing(4.0).children((
             label("Temperature", warmth_label),
-            Slider::new()
-                .automation_name("Temperature")
-                .automation_id("warmth")
-                .maximum(f64::from(NEUTRAL_KELVIN))
-                .minimum(f64::from(WARMEST_KELVIN))
-                .step_frequency(f64::from(KELVIN_STEP))
-                .value(f64::from(warmth.value))
-                .is_enabled(warmth.available && !loading)
-                .on_value_changed(context.callback(Message::Warmth)),
+            track,
             Grid::new()
                 .columns([GridLength::Star(1.0), GridLength::Auto])
                 .children((
@@ -610,7 +942,7 @@ impl Component for Panel {
             ));
 
         Border::new()
-            .padding(20.0)
+            .padding(PANEL_PADDING)
             .background(ThemeBrush::SolidBackground)
             .content(
                 Grid::new()
@@ -619,4 +951,147 @@ impl Component for Panel {
                     .children((display_controls, adjustments, footer)),
             )
     }
+}
+
+fn temperature_x(kelvin: u16) -> f64 {
+    let position = f64::from(kelvin - WARMEST_KELVIN) / f64::from(TEMPERATURE_RANGE);
+    THUMB_RADIUS + position * TRACK_LENGTH
+}
+
+fn temperature_at(x: f64) -> u16 {
+    let position = ((x - THUMB_RADIUS) / TRACK_LENGTH).clamp(0.0, 1.0);
+    let steps = position * f64::from(TEMPERATURE_RANGE) / f64::from(KELVIN_STEP);
+
+    WARMEST_KELVIN + steps.round() as u16 * KELVIN_STEP
+}
+
+fn temperature_tooltip(current: u16) -> View {
+    let track_center = THUMB_RADIUS + TRACK_LENGTH / 2.0;
+    let offset = temperature_x(current) - track_center;
+
+    Border::new()
+        .horizontal_alignment(HorizontalAlignment::Center)
+        .vertical_alignment(VerticalAlignment::Top)
+        .margin(Thickness::new(offset, -44.0, -offset, 0.0))
+        .background(ThemeBrush::SolidBackground)
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(1.0)
+        .corner_radius(4.0)
+        .content(
+            Border::new()
+                .background(ThemeBrush::CardBackground)
+                .corner_radius(3.0)
+                .padding(Thickness::new(8.0, 3.0, 8.0, 5.0))
+                .content(
+                    TextBlock::new()
+                        .text(current.to_string())
+                        .font_size(15.0)
+                        .font_weight(FontWeight::NORMAL)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ),
+        )
+}
+
+fn within_snap_range(current: u16, marker: u16) -> bool {
+    current.abs_diff(marker) <= SNAP_RADIUS_KELVIN
+}
+
+fn temperature_rail(current: u16, enabled: bool) -> View {
+    let rail = Border::new()
+        .corner_radius(2.0)
+        .background(ThemeBrush::PrimaryText)
+        .opacity(0.55)
+        .content(View::empty());
+    let fill = Border::new()
+        .width(temperature_x(current))
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .corner_radius(2.0)
+        .background(ThemeBrush::Accent)
+        .content(View::empty());
+
+    Grid::new()
+        .height(4.0)
+        .vertical_alignment(VerticalAlignment::Center)
+        .opacity(if enabled { 1.0 } else { 0.4 })
+        .children((rail, fill))
+}
+
+fn animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(std::ptr::addr_of_mut!(enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+    };
+
+    result.is_err() || enabled.as_bool()
+}
+
+fn temperature_thumb(current: u16, state: ThumbState, diameter: f64) -> View {
+    let left = temperature_x(current) - THUMB_RADIUS;
+    let normal_diameter = ThumbState::Normal.diameter();
+    let center_brush = if state == ThumbState::Disabled {
+        ThemeBrush::CardStroke
+    } else {
+        ThemeBrush::Accent
+    };
+
+    Border::new()
+        .width(2.0 * THUMB_RADIUS)
+        .height(2.0 * THUMB_RADIUS)
+        .corner_radius(THUMB_RADIUS)
+        .background(Color::rgb(69, 69, 69))
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Center)
+        .margin(Thickness::new(left, 0.0, 0.0, 0.0))
+        .content(
+            Border::new()
+                .width(normal_diameter)
+                .height(normal_diameter)
+                .corner_radius(normal_diameter / 2.0)
+                .scale(diameter / normal_diameter)
+                .background(center_brush)
+                .opacity(state.opacity())
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(View::empty()),
+        )
+}
+
+fn marker_layer(markers: &[u16]) -> View {
+    let dots = markers.iter().map(|&kelvin| {
+        let left = temperature_x(kelvin) - MARKER_RADIUS;
+
+        let dot = Border::new()
+            .width(2.0 * MARKER_RADIUS)
+            .height(2.0 * MARKER_RADIUS)
+            .corner_radius(MARKER_RADIUS)
+            .border_thickness(2.0)
+            .border_brush(Color::rgb(96, 96, 96))
+            .background(Color::rgb(76, 194, 255))
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .margin(Thickness::new(left, 0.0, 0.0, 0.0))
+            .content(View::empty());
+
+        (u32::from(kelvin), dot)
+    });
+
+    Grid::new()
+        .vertical_alignment(VerticalAlignment::Center)
+        .keyed_children(dots)
+}
+
+fn label(title: &str, value: String) -> View {
+    Grid::new()
+        .columns([GridLength::Star(1.0), GridLength::Auto])
+        .children((
+            TextBlock::new()
+                .text(title)
+                .font_weight(FontWeight::SEMI_BOLD),
+            TextBlock::new().text(value).grid_column(1).opacity(0.7),
+        ))
 }

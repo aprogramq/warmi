@@ -58,6 +58,7 @@ struct OriginalBrightness {
 
 #[derive(Debug)]
 pub enum Event {
+    TemperatureMarkersLoaded(Vec<u16>),
     Refreshed(Result<Vec<DisplayInfo>, String>),
     Applied {
         index: usize,
@@ -79,6 +80,7 @@ struct Change {
 
 #[derive(Default)]
 struct Pending {
+    temperature_markers: Option<Vec<u16>>,
     changes: BTreeMap<usize, Change>,
     last_change_at: Option<Instant>,
     refresh: bool,
@@ -88,7 +90,11 @@ struct Pending {
 
 impl Pending {
     fn has_work(&self) -> bool {
-        self.stop || self.refresh || self.restore_warmth || !self.changes.is_empty()
+        self.stop
+            || self.refresh
+            || self.restore_warmth
+            || self.temperature_markers.is_some()
+            || !self.changes.is_empty()
     }
 }
 
@@ -197,6 +203,13 @@ impl Controller {
         self.change(index, |change| change.warmth_kelvin = Some(kelvin));
     }
 
+    pub fn set_temperature_markers(&self, markers: Vec<u16>) {
+        let (lock, wake) = &*self.pending;
+
+        lock.lock().unwrap().temperature_markers = Some(markers);
+        wake.notify_one();
+    }
+
     fn worker(
         pending: Arc<(Mutex<Pending>, Condvar)>,
         events: Arc<Mutex<EventQueue>>,
@@ -204,12 +217,20 @@ impl Controller {
     ) {
         let mut displays: Vec<DisplayControl> = Vec::new();
         let mut settings = match SettingsStore::load() {
-            Ok(settings) => Some(settings),
+            Ok((settings, markers)) => {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(Event::TemperatureMarkersLoaded(markers));
+
+                Some(settings)
+            }
             Err(error) => {
                 eprintln!("Failed to load display settings: {error}");
                 None
             }
         };
+
         let (lock, wake) = &*pending;
         let mut save_at: Option<Instant> = None;
 
@@ -237,6 +258,7 @@ impl Controller {
             }
 
             let Pending {
+                temperature_markers,
                 changes,
                 last_change_at,
                 refresh,
@@ -273,11 +295,11 @@ impl Controller {
                 }
             }
 
-            if save_settings || stop {
+            if save_settings || stop || temperature_markers.is_some() {
                 save_at = None;
 
                 if let Some(settings) = &mut settings
-                    && let Err(error) = settings.save()
+                    && let Err(error) = settings.save(temperature_markers)
                 {
                     eprintln!("Failed to save display settings: {error}");
                 }

@@ -40,6 +40,8 @@ pub struct DisplaySettings {
 struct Settings {
     #[serde(alias = "monitors")]
     displays: BTreeMap<String, DisplaySettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    temperature_markers: Vec<u16>,
 }
 
 pub struct SettingsStore {
@@ -49,7 +51,7 @@ pub struct SettingsStore {
 }
 
 impl SettingsStore {
-    pub fn load() -> io::Result<Self> {
+    pub fn load() -> io::Result<(Self, Vec<u16>)> {
         let directory = dirs::data_local_dir()
             .ok_or_else(|| io::Error::other("Local AppData is unavailable"))?;
         let path = directory.join("Warmi").join("settings.json");
@@ -60,11 +62,14 @@ impl SettingsStore {
             Err(error) => return Err(error),
         };
 
-        Ok(Self {
+        let temperature_markers = settings.temperature_markers.clone();
+        let store = Self {
             path,
             settings,
             dirty: false,
-        })
+        };
+
+        Ok((store, temperature_markers))
     }
 
     pub fn get(&self, id: &str) -> Option<DisplaySettings> {
@@ -95,7 +100,12 @@ impl SettingsStore {
         self.dirty = true;
     }
 
-    pub fn save(&mut self) -> io::Result<()> {
+    pub fn save(&mut self, temperature_markers: Option<Vec<u16>>) -> io::Result<()> {
+        if let Some(markers) = temperature_markers {
+            self.settings.temperature_markers = markers;
+            self.dirty = true;
+        }
+
         if !self.dirty {
             return Ok(());
         }

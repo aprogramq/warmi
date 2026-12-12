@@ -47,6 +47,9 @@ const STARTUP_TIMEOUT_MS: u32 = 2000;
 const ADJUSTMENT_TIMER_ID: usize = 0xB81B;
 const ADJUSTMENT_IDLE_MS: u32 = 150;
 
+const THUMB_ANIMATION_TIMER_ID: usize = 0xB81C;
+const THUMB_ANIMATION_INTERVAL_MS: u32 = 16;
+
 const ICON_ID: u32 = 1;
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -148,6 +151,7 @@ pub enum Event {
     DisplayConfigurationChanged,
     DisplayWake,
     AdjustmentFinished,
+    ThumbAnimationFrame,
     Reset,
     Exit,
 }
@@ -287,6 +291,7 @@ impl Drop for Shell {
             let _ = KillTimer(Some(self.hwnd), DISPLAY_WAKE_TIMER_ID);
             let _ = KillTimer(Some(self.hwnd), STARTUP_TIMER_ID);
             let _ = KillTimer(Some(self.hwnd), ADJUSTMENT_TIMER_ID);
+            let _ = KillTimer(Some(self.hwnd), THUMB_ANIMATION_TIMER_ID);
             let _ = RemoveWindowSubclass(self.hwnd, Some(window_proc), SUBCLASS_ID);
             let _ = Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd, self.state.icon));
             let _ = DestroyIcon(self.state.icon);
@@ -416,6 +421,10 @@ unsafe extern "system" fn window_proc(
 
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == THUMB_ANIMATION_TIMER_ID => {
+            (state.callback)(Event::ThumbAnimationFrame);
+            return LRESULT(0);
+        }
         WM_TIMER if wparam.0 == DISPLAY_WAKE_TIMER_ID => {
             let remaining = state.wake_retries_left.get();
             if remaining > 0 {
@@ -465,6 +474,7 @@ unsafe extern "system" fn window_proc(
             let _ = KillTimer(Some(hwnd), DISPLAY_WAKE_TIMER_ID);
             let _ = KillTimer(Some(hwnd), STARTUP_TIMER_ID);
             let _ = KillTimer(Some(hwnd), ADJUSTMENT_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), THUMB_ANIMATION_TIMER_ID);
             let _ = RemoveWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID);
         },
         _ if state.taskbar_created != 0 && message == state.taskbar_created => {
@@ -524,6 +534,29 @@ pub fn wait_for_adjustment_to_finish() -> Result<()> {
     }
 
     Ok(())
+}
+
+pub fn start_thumb_animation() -> Result<()> {
+    let hwnd = find_panel()?;
+    let timer = unsafe {
+        SetTimer(
+            Some(hwnd),
+            THUMB_ANIMATION_TIMER_ID,
+            THUMB_ANIMATION_INTERVAL_MS,
+            None,
+        )
+    };
+    if timer == 0 {
+        return Err(Error::from_thread());
+    }
+
+    Ok(())
+}
+
+pub fn stop_thumb_animation() {
+    if let Ok(hwnd) = find_panel() {
+        let _ = unsafe { KillTimer(Some(hwnd), THUMB_ANIMATION_TIMER_ID) };
+    }
 }
 
 pub fn resize_panel(height: f64) -> Result<()> {
