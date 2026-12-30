@@ -23,9 +23,9 @@ fn main() {
     };
 
     let input = ui::PanelInput::start();
-    let _ = tray::StartupHook::install().inspect_err(|error| {
-        show_error(format!("Failed to prepare the panel for startup: {error}").as_str())
-    });
+    if let Err(error) = tray::prepare_startup() {
+        show_error(&format!("Failed to prepare the panel for startup: {error}"));
+    }
 
     if let Err(error) = App::run_component::<ui::Panel>(input) {
         show_error(&format!("Failed to start WinUI:\n{error}"));

@@ -39,7 +39,7 @@ Source: "{#WarmiExe}"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Warmi"; Filename: "{app}\warmi.exe"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Warmi"; ValueData: """{app}\warmi.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Warmi"; ValueData: """{app}\warmi.exe"" --autostart"; Flags: uninsdeletevalue; Tasks: autostart
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Warmi"; Flags: deletevalue; Tasks: not autostart
 
 [Run]

@@ -65,53 +65,67 @@ pub const PANEL_WIDTH: f64 = 360.0;
 pub const PANEL_HEIGHT: f64 = 286.0;
 
 thread_local! {
-    static STARTUP_HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    static STARTUP_HOOKS: Cell<Option<StartupHooks>> = const { Cell::new(None) };
 }
 
-pub struct StartupHook;
-
-impl StartupHook {
-    pub fn install() -> Result<Self> {
-        let hook = unsafe {
-            SetWindowsHookExW(
-                WH_CALLWNDPROCRET,
-                Some(Self::on_panel_title),
-                None,
-                GetCurrentThreadId(),
-            )?
-        };
-        STARTUP_HOOK.set(Some(hook));
-
-        Ok(Self)
-    }
-
-    unsafe extern "system" fn on_panel_title(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        let result = unsafe { CallNextHookEx(None, code, wparam, lparam) };
-        if code < 0 {
-            return result;
-        }
-
-        let message = unsafe { &*(lparam.0 as *const CWPRETSTRUCT) };
-        if message.message == WM_SETTEXT && is_panel(message.hwnd) {
-            StartupHook::remove();
-
-            // Reactor activates its window before running the tray effect.
-            set_panel_cloaked(message.hwnd, true);
-        }
-
-        result
-    }
-
-    fn remove() {
-        if let Some(hook) = STARTUP_HOOK.take() {
-            let _ = unsafe { UnhookWindowsHookEx(hook) };
-        }
-    }
+struct StartupHooks {
+    title: HHOOK,
+    activation: Option<HHOOK>,
 }
 
-impl Drop for StartupHook {
+pub fn prepare_startup() -> Result<()> {
+    let thread = unsafe { GetCurrentThreadId() };
+    let title =
+        unsafe { SetWindowsHookExW(WH_CALLWNDPROCRET, Some(on_panel_title), None, thread)? };
+    let mut hooks = StartupHooks {
+        title,
+        activation: None,
+    };
+
+    if is_autostart() {
+        hooks.activation =
+            Some(unsafe { SetWindowsHookExW(WH_CBT, Some(block_panel_activation), None, thread)? });
+    }
+
+    STARTUP_HOOKS.set(Some(hooks));
+    Ok(())
+}
+
+unsafe extern "system" fn on_panel_title(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let result = unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    if code < 0 {
+        return result;
+    }
+
+    let message = unsafe { &*(lparam.0 as *const CWPRETSTRUCT) };
+    if message.message == WM_SETTEXT && is_panel(message.hwnd) {
+        set_panel_cloaked(message.hwnd, true);
+    }
+
+    result
+}
+
+unsafe extern "system" fn block_panel_activation(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Reactor activates its window before running the tray effect, even when cloaked.
+    if code as u32 == HCBT_ACTIVATE && is_panel(HWND(wparam.0 as *mut _)) {
+        return LRESULT(1);
+    }
+
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+impl Drop for StartupHooks {
     fn drop(&mut self) {
-        Self::remove();
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.title);
+            if let Some(activation) = self.activation {
+                let _ = UnhookWindowsHookEx(activation);
+            }
+        }
     }
 }
 
@@ -122,7 +136,9 @@ impl Instance {
         let handle = unsafe { CreateMutexW(None, false, w!("Local\\Warmi.Tray"))? };
 
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            if let Ok(hwnd) = unsafe { FindWindowW(None, w!("Warmi")) } {
+            if !is_autostart()
+                && let Ok(hwnd) = unsafe { FindWindowW(None, w!("Warmi")) }
+            {
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_SHOW_PANEL, WPARAM(0), LPARAM(0)) };
             }
 
@@ -179,6 +195,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn attach(callback: impl Fn(Event) + 'static) -> Result<Self> {
+        let _hooks = STARTUP_HOOKS.take();
         let hwnd = find_panel()?;
         let shell = match Self::attach_to_window(hwnd, callback) {
             Ok(shell) => shell,
@@ -189,6 +206,12 @@ impl Shell {
         };
 
         let _ = position_panel(hwnd, Some(PANEL_HEIGHT));
+
+        if is_autostart() {
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            set_panel_cloaked(hwnd, false);
+            shell.state.startup.replace(Startup::Complete);
+        }
 
         Ok(shell)
     }
@@ -689,6 +712,10 @@ fn position_panel(hwnd: HWND, height: Option<f64>) -> Result<()> {
 
         SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, flags)
     }
+}
+
+fn is_autostart() -> bool {
+    std::env::args_os().skip(1).any(|arg| arg == "--autostart")
 }
 
 fn activate_panel(hwnd: HWND) {
